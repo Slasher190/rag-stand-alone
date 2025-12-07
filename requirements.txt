@@ -1,0 +1,30 @@
+# Core RAG-Anything dependencies
+# NOTE: lightrag-hku is NOT needed - we use local copy in ./lightrag/
+huggingface_hub
+mineru[core]
+tqdm
+
+# Scalable Storage Dependencies
+pymongo>=4.3.0
+redis>=4.5.0
+
+# FastAPI and Web Server
+fastapi>=0.104.0
+uvicorn[standard]>=0.24.0
+python-multipart>=0.0.6
+
+# Utilities
+python-dotenv>=1.0.0
+pydantic>=2.0.0
+pipmaster>=0.1.0
+
+# Optional: Image processing
+Pillow>=10.0.0
+
+# Optional: Text to PDF
+reportlab>=4.0.0
+
+# Streamlit for MinerU UI
+streamlit>=1.28.0
+requests>=2.31.0
+

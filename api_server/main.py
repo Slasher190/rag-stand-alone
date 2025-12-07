@@ -6,8 +6,10 @@ Independent of LightRAG API constraints
 
 import os
 import sys
+import json
 from pathlib import Path
 from typing import Optional, List, Dict, Any, Literal
+from urllib.parse import unquote
 import asyncio
 from datetime import datetime
 import uuid
@@ -532,17 +534,79 @@ async def list_documents(
     try:
         rag = await ensure_lightrag_initialized()
         
-        # Get document statuses from LightRAG
+        # Get document statuses from LightRAG using get_docs_paginated
         if hasattr(rag.lightrag, 'doc_status'):
-            all_docs = await rag.lightrag.doc_status.get_all()
-            
-            # Filter by status if provided
+            # Convert status string to DocStatus enum if provided
+            status_filter = None
             if status:
-                all_docs = {k: v for k, v in all_docs.items() if v.get("status") == status}
+                try:
+                    status_filter = DocStatus(status.lower())
+                except ValueError:
+                    # Invalid status, ignore filter
+                    pass
             
-            # Convert to list
+            # get_docs_paginated has max page_size of 200
+            # We need to collect enough documents to cover offset + limit
+            max_page_size = 200
+            needed_docs = offset + limit
+            
+            # Get total count first
+            status_counts = await rag.lightrag.doc_status.get_all_status_counts()
+            if status_filter:
+                total_count = status_counts.get(status_filter.value, 0)
+            else:
+                total_count = status_counts.get("all", 0)
+            
+            # Collect documents from multiple pages if needed
+            all_docs_list = []
+            current_page = 1
+            collected = 0
+            
+            while collected < needed_docs:
+                page_docs, _ = await rag.lightrag.doc_status.get_docs_paginated(
+                    status_filter=status_filter,
+                    page=current_page,
+                    page_size=max_page_size,
+                    sort_field="updated_at",
+                    sort_direction="desc"
+                )
+                
+                if not page_docs:
+                    break
+                
+                all_docs_list.extend(page_docs)
+                collected += len(page_docs)
+                
+                # If we got fewer than max_page_size, we've reached the end
+                if len(page_docs) < max_page_size:
+                    break
+                
+                current_page += 1
+                
+                # Safety limit to prevent infinite loops
+                if current_page > 100:
+                    break
+            
+            # Apply offset and limit to the collected results
+            paginated_docs = all_docs_list[offset:offset + limit]
+            
+            # Convert to response format
             documents = []
-            for doc_id, doc_data in list(all_docs.items())[offset:offset+limit]:
+            for doc_id, doc_status in paginated_docs:
+                # Handle both DocProcessingStatus objects and dicts
+                if hasattr(doc_status, 'status'):
+                    # It's a DocProcessingStatus object
+                    doc_data = {
+                        "status": str(doc_status.status),
+                        "file_path": getattr(doc_status, 'file_path', ''),
+                        "created_at": getattr(doc_status, 'created_at', ''),
+                        "updated_at": getattr(doc_status, 'updated_at', ''),
+                        "error_msg": getattr(doc_status, 'error_msg', None),
+                    }
+                else:
+                    # It's a dict
+                    doc_data = doc_status
+                
                 documents.append({
                     "id": doc_id,
                     "status": doc_data.get("status", "unknown"),
@@ -554,7 +618,7 @@ async def list_documents(
             
             return DocumentListResponse(
                 documents=documents,
-                total=len(all_docs)
+                total=total_count
             )
         else:
             return DocumentListResponse(documents=[], total=0)
@@ -1183,6 +1247,283 @@ async def clear_cache(request: ClearCacheRequest = ClearCacheRequest()):
     except Exception as e:
         logger.error(f"Error clearing cache: {str(e)}")
         logger.error(traceback.format_exc())
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/documents/{doc_id}/mineru/extraction")
+async def get_mineru_extraction(doc_id: str):
+    """
+    Get MinerU extraction results for a document.
+    
+    Returns bounding boxes, extracted text, and related files.
+    """
+    try:
+        rag = await ensure_lightrag_initialized()
+        
+        # Get document status to find file path
+        if not hasattr(rag.lightrag, 'doc_status'):
+            raise HTTPException(status_code=404, detail="Document status storage not available")
+        
+        # URL decode the doc_id in case it's encoded
+        doc_id = unquote(doc_id)
+        
+        doc_data = await rag.lightrag.doc_status.get_by_id(doc_id)
+        if not doc_data:
+            # Try to find by searching all documents
+            # Get a sample to see what IDs exist
+            try:
+                sample_docs, _ = await rag.lightrag.doc_status.get_docs_paginated(
+                    status_filter=None,
+                    page=1,
+                    page_size=10
+                )
+                available_ids = [did for did, _ in sample_docs]
+                logger.warning(f"Document {doc_id} not found. Available IDs (sample): {available_ids[:3]}")
+            except:
+                pass
+            raise HTTPException(status_code=404, detail=f"Document {doc_id} not found")
+        
+        file_path = doc_data.get("file_path", "")
+        if not file_path:
+            raise HTTPException(status_code=404, detail="File path not found for document")
+        
+        logger.info(f"Found document with file_path: {file_path}")
+        
+        # Find MinerU output directory
+        # Output structure: output/{track_id}_{filename}/auto/
+        track_id = doc_data.get("track_id", "")
+        
+        # If track_id is not in doc_data, try to extract it from file_path
+        # Format: upload_TIMESTAMP_HASH_filename.pdf -> track_id might be upload_TIMESTAMP_HASH
+        if not track_id:
+            file_name = Path(file_path).name
+            # Try to extract track_id pattern from filename
+            # Pattern: upload_YYYYMMDD_HHMMSS_hash_filename
+            if file_name.startswith("upload_"):
+                parts = file_name.split("_", 3)  # Split into: upload, YYYYMMDD, HHMMSS, hash_filename
+                if len(parts) >= 3:
+                    # Try: upload_YYYYMMDD_HHMMSS_hash
+                    potential_track_id = "_".join(parts[:3])
+                    track_id = potential_track_id
+        
+        # Search for output directory - try multiple patterns
+        output_base = Path(rag.config.working_dir) / "output"
+        output_dirs = []
+        
+        # First try with track_id if we have it
+        if track_id:
+            output_dirs = list(output_base.glob(f"{track_id}_*"))
+        
+        # Also try searching by filename
+        if not output_dirs:
+            file_name = Path(file_path).name
+            # Try exact filename match
+            output_dirs = list(output_base.glob(f"*{file_name}*"))
+            # Also try without extension
+            file_stem = Path(file_path).stem
+            if not output_dirs:
+                output_dirs = list(output_base.glob(f"*{file_stem}*"))
+        
+        # Try searching all subdirectories for any match
+        if not output_dirs:
+            file_name = Path(file_path).name
+            for subdir in output_base.iterdir():
+                if subdir.is_dir():
+                    # Check if filename appears in directory name
+                    if file_name in subdir.name or Path(file_name).stem in subdir.name:
+                        output_dirs = [subdir]
+                        break
+                    # Also check if track_id appears in directory name
+                    if track_id and track_id in subdir.name:
+                        output_dirs = [subdir]
+                        break
+        
+        if not output_dirs:
+            # List available output directories for debugging
+            available_dirs = [d.name for d in output_base.iterdir() if d.is_dir()][:5]
+            logger.error(f"MinerU output not found. File: {file_path}, Track ID: {track_id}, Available dirs: {available_dirs}")
+            raise HTTPException(
+                status_code=404, 
+                detail=f"MinerU extraction output not found. Searched in: {output_base}. Available dirs (sample): {available_dirs}"
+            )
+        
+        logger.info(f"Found MinerU output directory: {output_dirs[0].name}")
+        output_dir = output_dirs[0] / "auto"
+        if not output_dir.exists():
+            # Try without auto subdirectory
+            output_dir = output_dirs[0]
+            if not output_dir.exists():
+                raise HTTPException(status_code=404, detail="MinerU output directory not found")
+        
+        # Find output files - try multiple naming patterns
+        file_stem = Path(file_path).stem
+        # Remove track_id prefix if present
+        if file_stem.startswith(track_id):
+            file_stem = file_stem[len(track_id)+1:] if len(file_stem) > len(track_id) else file_stem
+        
+        # Try different file name patterns
+        possible_stems = [file_stem, f"{track_id}_{file_stem}", Path(file_path).name]
+        
+        middle_json = None
+        content_list_json = None
+        markdown_file = None
+        layout_pdf = None
+        span_pdf = None
+        origin_pdf = None
+        
+        for stem in possible_stems:
+            if not middle_json:
+                middle_json = output_dir / f"{stem}_middle.json"
+                if not middle_json.exists():
+                    middle_json = None
+            if not content_list_json:
+                content_list_json = output_dir / f"{stem}_content_list.json"
+                if not content_list_json.exists():
+                    content_list_json = None
+            if not markdown_file:
+                markdown_file = output_dir / f"{stem}.md"
+                if not markdown_file.exists():
+                    markdown_file = None
+            if not layout_pdf:
+                layout_pdf = output_dir / f"{stem}_layout.pdf"
+                if not layout_pdf.exists():
+                    layout_pdf = None
+            if not span_pdf:
+                span_pdf = output_dir / f"{stem}_span.pdf"
+                if not span_pdf.exists():
+                    span_pdf = None
+            if not origin_pdf:
+                origin_pdf = output_dir / f"{stem}_origin.pdf"
+                if not origin_pdf.exists():
+                    origin_pdf = None
+        
+        images_dir = output_dir / "images"
+        
+        result = {
+            "doc_id": doc_id,
+            "track_id": track_id,
+            "file_path": file_path,
+            "files": {}
+        }
+        
+        # Read middle.json (detailed bounding boxes)
+        if middle_json.exists():
+            with open(middle_json, 'r', encoding='utf-8') as f:
+                result["files"]["middle_json"] = json.load(f)
+        
+        # Read content_list.json (simplified content)
+        if content_list_json.exists():
+            with open(content_list_json, 'r', encoding='utf-8') as f:
+                result["files"]["content_list"] = json.load(f)
+        
+        # Read markdown
+        if markdown_file.exists():
+            with open(markdown_file, 'r', encoding='utf-8') as f:
+                result["files"]["markdown"] = f.read()
+        
+        # Check for PDF files
+        result["files"]["pdfs"] = {}
+        working_dir_path = Path(rag.config.working_dir).resolve()
+        if layout_pdf and layout_pdf.exists():
+            result["files"]["pdfs"]["layout"] = str(layout_pdf.resolve().relative_to(working_dir_path))
+        if span_pdf and span_pdf.exists():
+            result["files"]["pdfs"]["span"] = str(span_pdf.resolve().relative_to(working_dir_path))
+        if origin_pdf and origin_pdf.exists():
+            result["files"]["pdfs"]["origin"] = str(origin_pdf.resolve().relative_to(working_dir_path))
+        
+        # List images
+        result["files"]["images"] = []
+        if images_dir.exists():
+            result["files"]["images"] = [
+                str(img.resolve().relative_to(working_dir_path))
+                for img in images_dir.glob("*.jpg")
+            ] + [
+                str(img.resolve().relative_to(working_dir_path))
+                for img in images_dir.glob("*.png")
+            ]
+        
+        return result
+        
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error getting MinerU extraction: {e}")
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/documents/{doc_id}/mineru/progress")
+async def get_mineru_progress(doc_id: str):
+    """
+    Get MinerU extraction progress for a document.
+    """
+    try:
+        rag = await ensure_lightrag_initialized()
+        
+        # Get document status
+        if not hasattr(rag.lightrag, 'doc_status'):
+            raise HTTPException(status_code=404, detail="Document status storage not available")
+        
+        # URL decode the doc_id in case it's encoded
+        doc_id = unquote(doc_id)
+        
+        doc_data = await rag.lightrag.doc_status.get_by_id(doc_id)
+        if not doc_data:
+            raise HTTPException(status_code=404, detail=f"Document {doc_id} not found")
+        
+        status = doc_data.get("status", "unknown")
+        track_id = doc_data.get("track_id", "")
+        
+        # Check if output exists
+        has_output = False
+        if track_id:
+            output_base = Path(rag.config.working_dir) / "output"
+            output_dirs = list(output_base.glob(f"{track_id}_*"))
+            if output_dirs:
+                output_dir = output_dirs[0] / "auto"
+                has_output = output_dir.exists()
+        
+        return {
+            "doc_id": doc_id,
+            "status": status,
+            "has_extraction": has_output,
+            "progress": 100 if has_output else (50 if status == "processing" else 0)
+        }
+        
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error getting MinerU progress: {e}")
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/files/{file_path:path}")
+async def serve_file(file_path: str):
+    """
+    Serve files from the working directory (PDFs, images, etc.)
+    """
+    try:
+        rag = await ensure_lightrag_initialized()
+        file_full_path = Path(rag.config.working_dir) / file_path
+        
+        # Security check - ensure file is within working directory
+        if not str(file_full_path.resolve()).startswith(str(Path(rag.config.working_dir).resolve())):
+            raise HTTPException(status_code=403, detail="Access denied")
+        
+        if not file_full_path.exists():
+            raise HTTPException(status_code=404, detail="File not found")
+        
+        from fastapi.responses import FileResponse
+        return FileResponse(
+            path=file_full_path,
+            media_type="application/octet-stream"
+        )
+        
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error serving file: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -1830,6 +2171,8 @@ async def health_check():
 async def root():
     """Redirect root to webui"""
     return RedirectResponse(url="/webui")
+
+
 
 
 # Mount WebUI static files

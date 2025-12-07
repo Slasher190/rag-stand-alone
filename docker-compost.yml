@@ -1,0 +1,45 @@
+services:
+  # 1. Qdrant (Vector Storage)
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: lightrag_qdrant
+    ports:
+      - "6333:6333" # HTTP API
+      - "6334:6334" # GRPC
+    volumes:
+      - ./qdrant_storage:/qdrant/storage
+    restart: always
+
+  # 2. Redis (KV Storage)
+  redis:
+    image: redis:alpine
+    container_name: lightrag_redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - ./redis_data:/data
+    command: redis-server --appendonly yes
+    restart: always
+
+  # 3. MongoDB (Doc Status Storage)
+  mongo:
+    image: mongo:latest
+    container_name: lightrag_mongo
+    ports:
+      - "27017:27017"
+    volumes:
+      - ./mongo_data:/data/db
+    restart: always
+
+  # 4. Neo4j (Graph Storage)
+  neo4j:
+    image: neo4j:latest
+    container_name: lightrag_neo4j
+    ports:
+      - "7474:7474" # HTTP Browser UI
+      - "7687:7687" # Bolt Protocol
+    environment:
+      - NEO4J_AUTH=neo4j/password
+    volumes:
+      - ./neo4j_data:/data
+    restart: always
